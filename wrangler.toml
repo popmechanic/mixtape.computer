@@ -1,0 +1,26 @@
+# Cloudflare Worker configuration for wildcard subdomain routing
+name = "mixtape-wildcard"
+main = "worker.js"
+compatibility_date = "2024-12-01"
+
+# Environment variables
+[vars]
+PAGES_HOSTNAME = "mixtape-computer.pages.dev"
+
+# KV Namespace for tenant data
+[[kv_namespaces]]
+binding = "TENANTS"
+id = "17e5c9f2fea442a68da19d05396272f6"
+
+# Route configuration - uncomment and update after adding your domain to Cloudflare
+routes = [
+   { pattern = "mixtape.computer/*", zone_name = "mixtape.computer" },
+   { pattern = "*.mixtape.computer/*", zone_name = "mixtape.computer" }
+ ]
+
+# Production environment (optional - for separate prod config)
+# [env.production]
+# vars = { PAGES_HOSTNAME = "mixtape-computer.pages.dev" }
+# routes = [
+#   { pattern = "*.mixtape.computer/*", zone_name = "mixtape.computer" }
+# ]

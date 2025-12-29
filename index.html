@@ -1,0 +1,1196 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>mixtape.computer - Create & Share Mixtapes</title>
+  <meta name="description" content="Create beautiful mixtapes and share them with friends. Your own subdomain, your own vibe." />
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <script type="importmap">
+  {
+    "imports": {
+      "react": "https://esm.sh/react@18.3.1",
+      "react-dom": "https://esm.sh/react-dom@18.3.1?deps=react@18.3.1",
+      "react-dom/client": "https://esm.sh/react-dom@18.3.1/client?deps=react@18.3.1",
+      "react/jsx-runtime": "https://esm.sh/react@18.3.1/jsx-runtime",
+      "use-fireproof": "https://esm.sh/use-fireproof@0.20.0-dev-preview-50?deps=react@18.3.1&alias=multiformats:multiformats@13.3.4",
+      "@clerk/clerk-react": "https://esm.sh/@clerk/clerk-react@5?deps=react@18.3.1,react-dom@18.3.1",
+      "multiformats": "https://esm.sh/multiformats@13.3.4",
+      "multiformats/link": "https://esm.sh/multiformats@13.3.4/link"
+    }
+  }
+  </script>
+  <style>
+    @keyframes spin { to { transform: rotate(360deg); } }
+    @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.5; } }
+    @keyframes bounce { 0%, 100% { transform: translateY(-25%) translateX(-50%); } 50% { transform: translateY(0) translateX(-50%); } }
+    @keyframes float { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-10px); } }
+    @keyframes gradient { 0% { background-position: 0% 50%; } 50% { background-position: 100% 50%; } 100% { background-position: 0% 50%; } }
+    @keyframes fadeIn { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+    .animate-spin { animation: spin 2s linear infinite; }
+    .animate-pulse { animation: pulse 2s ease-in-out infinite; }
+    .animate-bounce { animation: bounce 1s ease infinite; }
+    .animate-float { animation: float 3s ease-in-out infinite; }
+    .animate-gradient { animation: gradient 8s ease infinite; background-size: 200% 200%; }
+    .animate-fadeIn { animation: fadeIn 0.3s ease-out; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="text/babel" data-type="module">
+    import React, { useState, useRef, useEffect, createContext, useContext } from "react";
+    import { createRoot } from "react-dom/client";
+    import { useFireproof } from "use-fireproof";
+    import { ClerkProvider, SignIn, SignUp, SignedIn, SignedOut, UserButton, useUser, useClerk, useAuth } from "@clerk/clerk-react";
+
+    // ============================================
+    // CONFIGURATION
+    // ============================================
+    const CONFIG = {
+      clerkPublishableKey: "pk_test_YW1hemluZy1kcmFnb24tMzAuY2xlcmsuYWNjb3VudHMuZGV2JA",
+      domain: "mixtape.computer",
+      appName: "mixtape",
+      appTitle: "mixtape.computer",
+      pricing: {
+        monthly: 5,
+        yearly: 50
+      },
+      adminUserIds: ["user_37RVUxFlyY5liPYtxN1bI3Gcsdz"]
+    };
+
+    // ============================================
+    // SUBDOMAIN DETECTION
+    // ============================================
+    function getSubdomain() {
+      const host = window.location.hostname;
+      const parts = host.split('.');
+
+      // localhost or IP - use query param for testing
+      if (host === 'localhost' || host === '127.0.0.1' || host.match(/^\d+\.\d+\.\d+\.\d+$/)) {
+        const params = new URLSearchParams(window.location.search);
+        return params.get('subdomain') || null;
+      }
+
+      // pages.dev deployment - use query param for testing, otherwise show landing
+      if (host.endsWith('.pages.dev')) {
+        const params = new URLSearchParams(window.location.search);
+        return params.get('subdomain') || null;
+      }
+
+      // Check if we have a subdomain (e.g., alice.mixtape.computer)
+      if (parts.length > 2) {
+        const subdomain = parts[0];
+        if (subdomain !== 'www') {
+          return subdomain;
+        }
+      }
+
+      return null;
+    }
+
+    const subdomain = getSubdomain();
+    const isAdmin = subdomain === 'admin';
+    const isLanding = !subdomain;
+    const isTenant = subdomain && !isAdmin;
+
+    // ============================================
+    // TENANT REGISTRY (shared database for subdomain claims)
+    // ============================================
+    function useTenantRegistry() {
+      const { database, useLiveQuery } = useFireproof(`${CONFIG.appName}-registry`);
+
+      const checkAvailability = async (name) => {
+        if (!name || name.length < 3) return null;
+        const reserved = ['admin', 'www', 'api', 'app', 'billing', 'dashboard', 'static', 'assets'];
+        if (reserved.includes(name.toLowerCase())) return false;
+
+        try {
+          const result = await database.get(`tenant:${name.toLowerCase()}`);
+          return false; // exists, not available
+        } catch (e) {
+          return true; // doesn't exist, available
+        }
+      };
+
+      const claimSubdomain = async (name, userId, email) => {
+        const doc = {
+          _id: `tenant:${name.toLowerCase()}`,
+          type: 'tenant',
+          subdomain: name.toLowerCase(),
+          ownerId: userId,
+          ownerEmail: email,
+          createdAt: Date.now(),
+          status: 'active'
+        };
+        await database.put(doc);
+        return doc;
+      };
+
+      const getTenants = () => useLiveQuery('type', { key: 'tenant' });
+
+      return { checkAvailability, claimSubdomain, getTenants, database };
+    }
+
+    // ============================================
+    // SUBSCRIPTION CONTEXT
+    // ============================================
+    const SubscriptionContext = createContext(null);
+
+    function SubscriptionProvider({ children }) {
+      const { user, isLoaded } = useUser();
+      const [subscription, setSubscription] = useState(null);
+      const [loading, setLoading] = useState(true);
+
+      useEffect(() => {
+        if (isLoaded && user) {
+          // Check Clerk user metadata for subscription status
+          // In production, integrate with Clerk Billing or your payment provider
+          const sub = user.publicMetadata?.subscription || null;
+          setSubscription(sub);
+          setLoading(false);
+        } else if (isLoaded) {
+          setLoading(false);
+        }
+      }, [user, isLoaded]);
+
+      const hasActiveSubscription = () => {
+        if (!subscription) return false;
+        if (subscription.status !== 'active') return false;
+        if (subscription.expiresAt && subscription.expiresAt < Date.now()) return false;
+        return true;
+      };
+
+      return (
+        <SubscriptionContext.Provider value={{ subscription, loading, hasActiveSubscription }}>
+          {children}
+        </SubscriptionContext.Provider>
+      );
+    }
+
+    function useSubscription() {
+      return useContext(SubscriptionContext);
+    }
+
+    // ============================================
+    // SUBSCRIPTION GATE
+    // ============================================
+    function SubscriptionGate({ children }) {
+      const { user } = useUser();
+      const { has } = useAuth();
+
+      // Check Clerk subscription - includes 'free' plan
+      const hasClerkSubscription = has && (has({ plan: 'free' }) || has({ plan: 'pro' }) || has({ plan: 'basic' }) || has({ plan: 'monthly' }) || has({ plan: 'yearly' }) || has({ plan: 'starter' }));
+
+      // Fallback: check user metadata for plan
+      const hasMetadataPlan = user?.unsafeMetadata?.plan && ['free', 'pro', 'basic', 'monthly', 'yearly', 'starter'].includes(user.unsafeMetadata.plan);
+
+      // Admin override
+      const isUserAdmin = CONFIG.adminUserIds.includes(user?.id);
+
+      const hasSubscription = isUserAdmin || hasClerkSubscription || hasMetadataPlan;
+
+      if (!hasSubscription) {
+        return <TenantRegistration />;
+      }
+
+      return children;
+    }
+
+    // ============================================
+    // TENANT REGISTRATION
+    // ============================================
+    function TenantRegistration() {
+      const { user } = useUser();
+      const [isRegistering, setIsRegistering] = useState(false);
+      const { claimSubdomain } = useTenantRegistry();
+
+      useEffect(() => {
+        // Skip if already has a plan
+        if (user?.unsafeMetadata?.plan) return;
+
+        const register = async () => {
+          setIsRegistering(true);
+
+          try {
+            // Update user metadata first
+            await user.update({
+              unsafeMetadata: {
+                ...user.unsafeMetadata,
+                plan: 'free',
+                subdomain,
+                registeredAt: new Date().toISOString()
+              }
+            });
+
+            // Claim subdomain in local registry
+            await claimSubdomain(subdomain, user.id, user.primaryEmailAddress?.emailAddress);
+
+            // Register with API
+            await fetch(`https://${CONFIG.domain}/api/tenants/register`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                subdomain,
+                userId: user.id,
+                email: user.primaryEmailAddress?.emailAddress,
+                plan: 'free'
+              })
+            });
+          } catch (err) {
+            console.error('Failed to register tenant:', err);
+          }
+
+          setIsRegistering(false);
+        };
+
+        if (user) register();
+      }, [user]);
+
+      if (isRegistering || !user?.unsafeMetadata?.plan) {
+        return (
+          <div className="min-h-screen bg-[oklch(0.12_0.03_30)] text-[oklch(0.95_0.01_90)] flex items-center justify-center">
+            <div className="text-center">
+              <div className="text-6xl mb-4 animate-spin">📼</div>
+              <p className="text-xl font-medium">Setting up your studio...</p>
+              <p className="text-[oklch(0.5_0.02_30)] mt-2">This will only take a moment</p>
+            </div>
+          </div>
+        );
+      }
+
+      return null;
+    }
+
+    // ============================================
+    // LANDING PAGE
+    // ============================================
+    function LandingPage() {
+      const [desiredSubdomain, setDesiredSubdomain] = useState('');
+      const [isAvailable, setIsAvailable] = useState(null);
+      const [checking, setChecking] = useState(false);
+      const { checkAvailability } = useTenantRegistry();
+
+      const handleCheck = async (name) => {
+        if (!name || name.length < 3) {
+          setIsAvailable(null);
+          return;
+        }
+        setChecking(true);
+        const available = await checkAvailability(name);
+        setIsAvailable(available);
+        setChecking(false);
+      };
+
+      const handleCreate = () => {
+        if (isAvailable && desiredSubdomain) {
+          const targetUrl = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1'
+            ? `${window.location.origin}?subdomain=${desiredSubdomain}`
+            : `https://${desiredSubdomain}.${CONFIG.domain}`;
+          window.location.href = targetUrl;
+        }
+      };
+
+      return (
+        <div className="min-h-screen bg-[oklch(0.12_0.03_30)] text-[oklch(0.95_0.01_90)]">
+          {/* Hero */}
+          <div className="relative overflow-hidden">
+            <div className="absolute inset-0 bg-[linear-gradient(135deg_in_oklch,oklch(0.2_0.1_25),oklch(0.15_0.05_350))] animate-gradient"></div>
+            <div className="relative max-w-6xl mx-auto px-4 py-20 md:py-32">
+              <div className="text-center">
+                <div className="text-8xl mb-6 animate-float">📼</div>
+                <h1 className="text-5xl md:text-7xl font-black mb-4 tracking-tight">
+                  {CONFIG.appTitle}
+                </h1>
+                <p className="text-xl md:text-2xl text-[oklch(0.7_0.02_30)] mb-8 max-w-2xl mx-auto">
+                  Create beautiful mixtapes. Share them with friends. <br/>
+                  <span className="text-[oklch(0.65_0.2_25)]">Your own subdomain. Your own vibe.</span>
+                </p>
+
+                {/* Subdomain Picker */}
+                <div className="max-w-md mx-auto bg-[oklch(0.18_0.02_30)] rounded-2xl p-6 border-2 border-[oklch(0.25_0.02_30)]">
+                  <label className="block text-left text-sm font-medium mb-2 text-[oklch(0.7_0.02_30)]">
+                    Claim your mixtape URL
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      value={desiredSubdomain}
+                      onChange={(e) => {
+                        const val = e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, '');
+                        setDesiredSubdomain(val);
+                        handleCheck(val);
+                      }}
+                      placeholder="yourname"
+                      className="flex-1 px-4 py-3 bg-[oklch(0.1_0.02_30)] border-2 border-[oklch(0.3_0.02_30)] rounded-xl text-lg font-mono focus:outline-none focus:border-[oklch(0.65_0.2_25)] transition-colors"
+                    />
+                    <span className="text-[oklch(0.5_0.02_30)] font-mono text-sm">.{CONFIG.domain}</span>
+                  </div>
+
+                  {desiredSubdomain && (
+                    <div className="mt-3 text-left text-sm animate-fadeIn">
+                      {checking ? (
+                        <span className="text-[oklch(0.6_0.02_30)]">Checking availability...</span>
+                      ) : isAvailable === true ? (
+                        <span className="text-green-400">✓ {desiredSubdomain}.{CONFIG.domain} is available!</span>
+                      ) : isAvailable === false ? (
+                        <span className="text-red-400">✗ Already taken or reserved</span>
+                      ) : null}
+                    </div>
+                  )}
+
+                  <button
+                    onClick={handleCreate}
+                    disabled={!isAvailable || !desiredSubdomain}
+                    className="w-full mt-4 px-6 py-4 bg-[oklch(0.65_0.2_25)] hover:bg-[oklch(0.55_0.2_25)] disabled:bg-[oklch(0.3_0.02_30)] disabled:cursor-not-allowed rounded-xl font-bold text-lg transition-all active:scale-[0.98]"
+                  >
+                    Create My Mixtape →
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Features */}
+          <div className="max-w-6xl mx-auto px-4 py-20">
+            <div className="grid md:grid-cols-3 gap-8">
+              <div className="bg-[oklch(0.18_0.02_30)] rounded-2xl p-8 border-2 border-[oklch(0.25_0.02_30)] hover:border-[oklch(0.35_0.02_30)] transition-colors">
+                <div className="text-4xl mb-4">🎵</div>
+                <h3 className="text-xl font-bold mb-2">Upload Tracks</h3>
+                <p className="text-[oklch(0.6_0.02_30)]">
+                  Drag and drop MP3s. Add cover art. Name your tracks. Easy.
+                </p>
+              </div>
+              <div className="bg-[oklch(0.18_0.02_30)] rounded-2xl p-8 border-2 border-[oklch(0.25_0.02_30)] hover:border-[oklch(0.35_0.02_30)] transition-colors">
+                <div className="text-4xl mb-4">🔗</div>
+                <h3 className="text-xl font-bold mb-2">Share Instantly</h3>
+                <p className="text-[oklch(0.6_0.02_30)]">
+                  Your mixtape gets its own URL. Share it anywhere.
+                </p>
+              </div>
+              <div className="bg-[oklch(0.18_0.02_30)] rounded-2xl p-8 border-2 border-[oklch(0.25_0.02_30)] hover:border-[oklch(0.35_0.02_30)] transition-colors">
+                <div className="text-4xl mb-4">💿</div>
+                <h3 className="text-xl font-bold mb-2">Retro Vibes</h3>
+                <p className="text-[oklch(0.6_0.02_30)]">
+                  Beautiful cassette-inspired design that makes sharing feel special.
+                </p>
+              </div>
+            </div>
+          </div>
+
+          {/* Pricing */}
+          <div className="max-w-4xl mx-auto px-4 py-20">
+            <h2 className="text-3xl font-black text-center mb-12">Simple Pricing</h2>
+            <div className="grid md:grid-cols-2 gap-8">
+              <div className="bg-[oklch(0.18_0.02_30)] rounded-2xl p-8 border-2 border-[oklch(0.25_0.02_30)] hover:border-[oklch(0.35_0.02_30)] transition-colors">
+                <h3 className="text-xl font-bold mb-2">Monthly</h3>
+                <div className="text-4xl font-black mb-4">${CONFIG.pricing.monthly}<span className="text-lg font-normal text-[oklch(0.5_0.02_30)]">/mo</span></div>
+                <ul className="space-y-2 text-[oklch(0.7_0.02_30)]">
+                  <li>✓ Your own subdomain</li>
+                  <li>✓ Unlimited tracks</li>
+                  <li>✓ Custom cover art</li>
+                  <li>✓ Share with anyone</li>
+                </ul>
+              </div>
+              <div className="bg-[oklch(0.65_0.2_25)]/10 rounded-2xl p-8 border-2 border-[oklch(0.65_0.2_25)]">
+                <div className="text-xs font-bold text-[oklch(0.65_0.2_25)] mb-2">SAVE 17%</div>
+                <h3 className="text-xl font-bold mb-2">Yearly</h3>
+                <div className="text-4xl font-black mb-4">${CONFIG.pricing.yearly}<span className="text-lg font-normal text-[oklch(0.5_0.02_30)]">/yr</span></div>
+                <ul className="space-y-2 text-[oklch(0.7_0.02_30)]">
+                  <li>✓ Everything in Monthly</li>
+                  <li>✓ Priority support</li>
+                  <li>✓ Early access to features</li>
+                  <li>✓ 2 months free</li>
+                </ul>
+              </div>
+            </div>
+          </div>
+
+          {/* Footer */}
+          <footer className="border-t border-[oklch(0.2_0.02_30)] py-8">
+            <div className="max-w-6xl mx-auto px-4 text-center text-[oklch(0.4_0.02_30)]">
+              <p>Made with 💿 • {CONFIG.appTitle}</p>
+            </div>
+          </footer>
+        </div>
+      );
+    }
+
+    // ============================================
+    // TENANT MIXTAPE APP (with Auth)
+    // ============================================
+    function MixtapeApp() {
+      const { user } = useUser();
+      const tenantDb = `${CONFIG.appName}-${subdomain}`;
+      const { database, useLiveQuery, useDocument } = useFireproof(tenantDb);
+
+      const [isPlaying, setIsPlaying] = useState(false);
+      const [currentTrackIndex, setCurrentTrackIndex] = useState(0);
+      const [isDragging, setIsDragging] = useState(false);
+      const [showCopied, setShowCopied] = useState(false);
+      const [editingTrack, setEditingTrack] = useState(null);
+      const audioRef = useRef(null);
+      const fileInputRef = useRef(null);
+
+      const { doc: mixtape, merge: mergeMixtape, save: saveMixtape } = useDocument({
+        _id: "mixtape:main",
+        name: `${subdomain}'s Mixtape`,
+        description: "Made with love",
+        coverImage: null,
+        type: "mixtape",
+        ownerId: user?.id
+      });
+
+      // Mark mixtape as claimed on first visit
+      useEffect(() => {
+        if (user && !mixtape.claimed) {
+          mergeMixtape({ claimed: true, ownerId: user.id });
+          saveMixtape();
+        }
+      }, [user]);
+
+      const { docs: tracks } = useLiveQuery("type", { key: "track" });
+      const sortedTracks = [...tracks].sort((a, b) => (a.order || 0) - (b.order || 0));
+      const currentTrack = sortedTracks[currentTrackIndex];
+
+      useEffect(() => {
+        if (audioRef.current && currentTrack?.audioData) {
+          audioRef.current.src = currentTrack.audioData;
+          if (isPlaying) audioRef.current.play();
+        }
+      }, [currentTrackIndex, currentTrack?.audioData]);
+
+      const handleFileUpload = async (files) => {
+        for (const file of files) {
+          if (file.type.startsWith("audio/")) {
+            const reader = new FileReader();
+            reader.onload = async (e) => {
+              await database.put({
+                type: "track",
+                name: file.name.replace(/\.[^/.]+$/, ""),
+                artist: "Unknown Artist",
+                audioData: e.target.result,
+                coverImage: null,
+                order: sortedTracks.length,
+                createdAt: Date.now()
+              });
+            };
+            reader.readAsDataURL(file);
+          }
+        }
+      };
+
+      const handleImageUpload = async (file, trackId = null) => {
+        const reader = new FileReader();
+        reader.onload = async (e) => {
+          if (trackId) {
+            const track = tracks.find(t => t._id === trackId);
+            if (track) {
+              await database.put({ ...track, coverImage: e.target.result });
+            }
+          } else {
+            mergeMixtape({ coverImage: e.target.result });
+            saveMixtape();
+          }
+        };
+        reader.readAsDataURL(file);
+      };
+
+      const playTrack = (index) => {
+        setCurrentTrackIndex(index);
+        setIsPlaying(true);
+        audioRef.current?.play();
+      };
+
+      const togglePlay = () => {
+        if (!currentTrack) return;
+        if (isPlaying) {
+          audioRef.current?.pause();
+        } else {
+          audioRef.current?.play();
+        }
+        setIsPlaying(!isPlaying);
+      };
+
+      const nextTrack = () => {
+        if (currentTrackIndex < sortedTracks.length - 1) {
+          setCurrentTrackIndex(currentTrackIndex + 1);
+        }
+      };
+
+      const prevTrack = () => {
+        if (currentTrackIndex > 0) {
+          setCurrentTrackIndex(currentTrackIndex - 1);
+        }
+      };
+
+      const copyShareLink = () => {
+        navigator.clipboard.writeText(window.location.href);
+        setShowCopied(true);
+        setTimeout(() => setShowCopied(false), 2000);
+      };
+
+      const updateTrack = async (trackId, updates) => {
+        const track = tracks.find(t => t._id === trackId);
+        if (track) {
+          await database.put({ ...track, ...updates });
+        }
+      };
+
+      const deleteTrack = async (trackId) => {
+        await database.del(trackId);
+        if (currentTrackIndex >= sortedTracks.length - 1) {
+          setCurrentTrackIndex(Math.max(0, currentTrackIndex - 1));
+        }
+      };
+
+      const displaySubdomain = subdomain || 'demo';
+      const displayUrl = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1'
+        ? `${displaySubdomain}.${CONFIG.domain}`
+        : window.location.hostname;
+
+      return (
+        <div className="min-h-screen bg-[oklch(0.12_0.03_30)] text-[oklch(0.95_0.01_90)] p-4 md:p-8">
+          <audio
+            ref={audioRef}
+            onEnded={nextTrack}
+            onPlay={() => setIsPlaying(true)}
+            onPause={() => setIsPlaying(false)}
+          />
+
+          <div className="max-w-2xl mx-auto">
+            {/* Header with User */}
+            <header className="flex items-center justify-between mb-8">
+              <div>
+                <h1 className="text-2xl md:text-3xl font-black tracking-tight">
+                  📼 {displayUrl}
+                </h1>
+                <p className="text-[oklch(0.5_0.02_30)] text-sm">your personal mixtape</p>
+              </div>
+              <UserButton afterSignOutUrl={`https://${CONFIG.domain}`} />
+            </header>
+
+            {/* Cassette Tape Visual */}
+            <div className="relative bg-[oklch(0.92_0.04_85)] rounded-2xl p-6 mb-6 shadow-2xl border-4 border-[oklch(0.25_0.03_30)]">
+              <div className="bg-white rounded-lg p-4 mb-4 border-2 border-[oklch(0.8_0.02_90)]">
+                <input
+                  type="text"
+                  value={mixtape.name}
+                  onChange={(e) => mergeMixtape({ name: e.target.value })}
+                  onBlur={saveMixtape}
+                  className="w-full text-2xl font-bold text-center bg-transparent text-[oklch(0.2_0.02_30)] outline-none"
+                  placeholder="Name your mixtape..."
+                />
+                <input
+                  type="text"
+                  value={mixtape.description}
+                  onChange={(e) => mergeMixtape({ description: e.target.value })}
+                  onBlur={saveMixtape}
+                  className="w-full text-sm text-center bg-transparent text-[oklch(0.4_0.02_30)] outline-none mt-1"
+                  placeholder="Add a description..."
+                />
+              </div>
+
+              {/* Tape Reels */}
+              <div className="flex justify-center items-center gap-8 py-4">
+                <div className={`w-20 h-20 rounded-full bg-[oklch(0.35_0.08_50)] border-4 border-[oklch(0.25_0.05_40)] flex items-center justify-center ${isPlaying ? 'animate-spin' : ''}`}>
+                  <div className="w-8 h-8 rounded-full bg-[oklch(0.2_0.03_30)]"></div>
+                </div>
+                <div className="flex-1 h-2 bg-[oklch(0.35_0.08_50)] rounded-full max-w-[100px]"></div>
+                <div className={`w-20 h-20 rounded-full bg-[oklch(0.35_0.08_50)] border-4 border-[oklch(0.25_0.05_40)] flex items-center justify-center ${isPlaying ? 'animate-spin' : ''}`}>
+                  <div className="w-8 h-8 rounded-full bg-[oklch(0.2_0.03_30)]"></div>
+                </div>
+              </div>
+
+              {currentTrack && (
+                <div className="text-center text-[oklch(0.3_0.02_30)] text-sm mt-2">
+                  <span className="font-semibold">{currentTrack.name}</span>
+                  <span className="mx-2">•</span>
+                  <span className="opacity-70">{currentTrack.artist}</span>
+                </div>
+              )}
+
+              {/* Playback Controls */}
+              <div className="flex justify-center items-center gap-4 mt-4">
+                <button onClick={prevTrack} className="w-12 h-12 rounded-full bg-[oklch(0.2_0.02_30)] text-white flex items-center justify-center hover:bg-[oklch(0.3_0.02_30)] transition-all active:scale-95">⏮</button>
+                <button onClick={togglePlay} className="w-16 h-16 rounded-full bg-[oklch(0.65_0.2_25)] text-white flex items-center justify-center text-2xl hover:bg-[oklch(0.55_0.2_25)] transition-all active:scale-95 shadow-lg">
+                  {isPlaying ? '⏸' : '▶'}
+                </button>
+                <button onClick={nextTrack} className="w-12 h-12 rounded-full bg-[oklch(0.2_0.02_30)] text-white flex items-center justify-center hover:bg-[oklch(0.3_0.02_30)] transition-all active:scale-95">⏭</button>
+              </div>
+            </div>
+
+            {/* Drop Zone */}
+            <div
+              onDragOver={(e) => { e.preventDefault(); setIsDragging(true); }}
+              onDragLeave={() => setIsDragging(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setIsDragging(false);
+                handleFileUpload(Array.from(e.dataTransfer.files));
+              }}
+              onClick={() => fileInputRef.current?.click()}
+              className={`border-4 border-dashed rounded-2xl p-8 text-center cursor-pointer transition-all mb-6 ${isDragging ? 'border-[oklch(0.65_0.2_25)] bg-[oklch(0.65_0.2_25)]/10 scale-105' : 'border-[oklch(0.4_0.02_30)] hover:border-[oklch(0.65_0.2_25)] hover:bg-[oklch(0.2_0.02_30)]'}`}
+            >
+              <input ref={fileInputRef} type="file" accept="audio/*" multiple className="hidden" onChange={(e) => handleFileUpload(Array.from(e.target.files))} />
+              <div className="text-4xl mb-2">🎵</div>
+              <p className="font-bold text-lg">Drop MP3s here</p>
+              <p className="text-sm text-[oklch(0.6_0.02_30)]">or click to browse</p>
+            </div>
+
+            {/* Track List */}
+            {sortedTracks.length > 0 && (
+              <div className="bg-[oklch(0.18_0.02_30)] rounded-2xl p-4 mb-6">
+                <h2 className="text-lg font-bold mb-4 flex items-center gap-2">
+                  <span>🎶</span> Tracks ({sortedTracks.length})
+                </h2>
+                <div className="space-y-2">
+                  {sortedTracks.map((track, index) => (
+                    <div
+                      key={track._id}
+                      className={`flex items-center gap-3 p-3 rounded-xl transition-all cursor-pointer ${currentTrackIndex === index && isPlaying ? 'bg-[oklch(0.65_0.2_25)]/20 ring-2 ring-[oklch(0.65_0.2_25)]' : 'bg-[oklch(0.22_0.02_30)] hover:bg-[oklch(0.28_0.02_30)]'}`}
+                      onClick={() => playTrack(index)}
+                    >
+                      <div className="w-8 h-8 rounded-lg bg-[oklch(0.3_0.02_30)] flex items-center justify-center text-sm font-bold">
+                        {currentTrackIndex === index && isPlaying ? <span className="animate-pulse">♪</span> : index + 1}
+                      </div>
+                      <div
+                        className="w-12 h-12 rounded-lg bg-[oklch(0.35_0.08_50)] flex items-center justify-center overflow-hidden cursor-pointer hover:ring-2 hover:ring-[oklch(0.65_0.2_25)]"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          const input = document.createElement('input');
+                          input.type = 'file';
+                          input.accept = 'image/*';
+                          input.onchange = (ev) => handleImageUpload(ev.target.files[0], track._id);
+                          input.click();
+                        }}
+                      >
+                        {track.coverImage ? <img src={track.coverImage} alt="" className="w-full h-full object-cover" /> : <span className="text-xl">🖼</span>}
+                      </div>
+                      <div className="flex-1 min-w-0">
+                        {editingTrack === track._id ? (
+                          <div className="space-y-1" onClick={(e) => e.stopPropagation()}>
+                            <input type="text" value={track.name} onChange={(e) => updateTrack(track._id, { name: e.target.value })} className="w-full bg-[oklch(0.15_0.02_30)] rounded px-2 py-1 text-sm font-semibold" placeholder="Song name" />
+                            <input type="text" value={track.artist} onChange={(e) => updateTrack(track._id, { artist: e.target.value })} className="w-full bg-[oklch(0.15_0.02_30)] rounded px-2 py-1 text-xs text-[oklch(0.6_0.02_30)]" placeholder="Artist" />
+                          </div>
+                        ) : (
+                          <>
+                            <p className="font-semibold truncate">{track.name}</p>
+                            <p className="text-sm text-[oklch(0.6_0.02_30)] truncate">{track.artist}</p>
+                          </>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
+                        <button onClick={() => setEditingTrack(editingTrack === track._id ? null : track._id)} className="w-8 h-8 rounded-lg bg-[oklch(0.3_0.02_30)] hover:bg-[oklch(0.4_0.02_30)] flex items-center justify-center text-sm">✏️</button>
+                        <button onClick={() => deleteTrack(track._id)} className="w-8 h-8 rounded-lg bg-[oklch(0.3_0.02_30)] hover:bg-red-500/50 flex items-center justify-center text-sm">🗑</button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Share Button */}
+            <div className="text-center">
+              <button onClick={copyShareLink} className="px-8 py-4 bg-[oklch(0.65_0.2_25)] hover:bg-[oklch(0.55_0.2_25)] rounded-full font-bold text-lg transition-all active:scale-95 shadow-lg inline-flex items-center gap-2">
+                {showCopied ? <>✨ Link Copied!</> : <>🔗 Share Mixtape</>}
+              </button>
+              <p className="text-sm text-[oklch(0.5_0.02_30)] mt-3">Share your mixtape with friends!</p>
+            </div>
+
+            <footer className="text-center mt-12 text-[oklch(0.4_0.02_30)] text-sm">
+              <p>Made with 💿 at <a href={`https://${CONFIG.domain}`} className="underline hover:text-[oklch(0.65_0.2_25)]">{CONFIG.domain}</a></p>
+            </footer>
+          </div>
+
+          {showCopied && (
+            <div className="fixed bottom-8 left-1/2 -translate-x-1/2 bg-[oklch(0.65_0.2_25)] text-white px-6 py-3 rounded-full font-bold shadow-2xl animate-bounce">
+              ✨ Link copied to clipboard!
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    // ============================================
+    // AUTH WRAPPER FOR TENANT
+    // ============================================
+    function TenantApp() {
+      const [authMode, setAuthMode] = useState('sign-in');
+
+      return (
+        <SubscriptionProvider>
+          <div className="min-h-screen bg-[oklch(0.12_0.03_30)] text-[oklch(0.95_0.01_90)]">
+            <SignedOut>
+              <div className="min-h-screen flex items-center justify-center p-4">
+                <div className="w-full max-w-md">
+                  <div className="text-center mb-8">
+                    <div className="text-6xl mb-4">📼</div>
+                    <h1 className="text-2xl font-bold mb-2">{subdomain}.{CONFIG.domain}</h1>
+                    <p className="text-[oklch(0.6_0.02_30)]">Sign in to access this mixtape</p>
+                  </div>
+                  <div className="bg-[oklch(0.18_0.02_30)] rounded-2xl p-6 border-2 border-[oklch(0.25_0.02_30)]">
+                    {authMode === 'sign-in' ? (
+                      <>
+                        <SignIn routing="hash" />
+                        <p className="text-center mt-4 text-sm text-[oklch(0.5_0.02_30)]">
+                          Don't have an account?{' '}
+                          <button onClick={() => setAuthMode('sign-up')} className="text-[oklch(0.65_0.2_25)] hover:underline">Sign up</button>
+                        </p>
+                      </>
+                    ) : (
+                      <>
+                        <SignUp routing="hash" />
+                        <p className="text-center mt-4 text-sm text-[oklch(0.5_0.02_30)]">
+                          Already have an account?{' '}
+                          <button onClick={() => setAuthMode('sign-in')} className="text-[oklch(0.65_0.2_25)] hover:underline">Sign in</button>
+                        </p>
+                      </>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </SignedOut>
+            <SignedIn>
+              <SubscriptionGate>
+                <MixtapeApp />
+              </SubscriptionGate>
+            </SignedIn>
+          </div>
+        </SubscriptionProvider>
+      );
+    }
+
+    // ============================================
+    // ADMIN DASHBOARD
+    // ============================================
+    function AdminDashboard() {
+      const { user } = useUser();
+      const [stats, setStats] = useState({ tenantCount: 0, userCount: 0, subscriberCount: 0, mrr: 0 });
+      const [tenants, setTenants] = useState([]);
+      const [loading, setLoading] = useState(true);
+      const [activeTab, setActiveTab] = useState('overview');
+
+      const isAuthorized = CONFIG.adminUserIds.includes(user?.id) || CONFIG.adminUserIds.length === 0;
+
+      // Fetch data from API
+      useEffect(() => {
+        if (!isAuthorized) return;
+
+        const fetchData = async () => {
+          try {
+            const apiBase = `https://${CONFIG.domain}`;
+            const [statsRes, tenantsRes] = await Promise.all([
+              fetch(`${apiBase}/api/stats`),
+              fetch(`${apiBase}/api/tenants`)
+            ]);
+
+            if (statsRes.ok) {
+              const statsData = await statsRes.json();
+              setStats(statsData);
+            }
+
+            if (tenantsRes.ok) {
+              const tenantsData = await tenantsRes.json();
+              setTenants(tenantsData.tenants || []);
+            }
+          } catch (error) {
+            console.error('Failed to fetch admin data:', error);
+          } finally {
+            setLoading(false);
+          }
+        };
+
+        fetchData();
+        const interval = setInterval(fetchData, 30000);
+        return () => clearInterval(interval);
+      }, [isAuthorized]);
+
+      if (!isAuthorized) {
+        return (
+          <div className="min-h-screen bg-[oklch(0.12_0.03_30)] text-[oklch(0.95_0.01_90)] flex items-center justify-center">
+            <div className="text-center">
+              <div className="text-6xl mb-4">🔒</div>
+              <h1 className="text-2xl font-bold mb-2">Access Denied</h1>
+              <p className="text-[oklch(0.5_0.02_30)]">You don't have admin access.</p>
+              <p className="text-[oklch(0.4_0.02_30)] text-sm mt-2">Your user ID: {user?.id}</p>
+            </div>
+          </div>
+        );
+      }
+
+      const subscribedTenants = tenants.filter(t => t.subscriptionStatus === 'active');
+      const trialTenants = tenants.filter(t => !t.subscriptionStatus || t.subscriptionStatus === 'trial');
+
+      return (
+        <div className="min-h-screen bg-[oklch(0.12_0.03_30)] text-[oklch(0.95_0.01_90)] p-8">
+          <div className="max-w-6xl mx-auto">
+            <header className="flex items-center justify-between mb-8">
+              <div>
+                <h1 className="text-3xl font-black">📼 Admin Dashboard</h1>
+                <p className="text-[oklch(0.5_0.02_30)]">Manage all mixtapes</p>
+              </div>
+              <UserButton />
+            </header>
+
+            {/* Tab Navigation */}
+            <div className="flex gap-2 mb-6">
+              {['overview', 'tenants', 'billing'].map((tab) => (
+                <button
+                  key={tab}
+                  onClick={() => setActiveTab(tab)}
+                  className={`px-4 py-2 rounded-lg font-medium transition-colors capitalize ${
+                    activeTab === tab
+                      ? 'bg-[oklch(0.65_0.2_25)] text-white'
+                      : 'bg-[oklch(0.18_0.02_30)] text-[oklch(0.6_0.02_30)] hover:bg-[oklch(0.22_0.02_30)]'
+                  }`}
+                >
+                  {tab}
+                </button>
+              ))}
+            </div>
+
+            {/* Overview Tab */}
+            {activeTab === 'overview' && (
+              <>
+                <div className="grid md:grid-cols-4 gap-6 mb-8">
+                  <div className="bg-[oklch(0.18_0.02_30)] rounded-2xl p-6 border-2 border-[oklch(0.25_0.02_30)]">
+                    <div className="text-3xl font-black text-[oklch(0.65_0.2_25)]">
+                      {loading ? '...' : stats.tenantCount}
+                    </div>
+                    <div className="text-[oklch(0.5_0.02_30)]">Total Mixtapes</div>
+                  </div>
+                  <div className="bg-[oklch(0.18_0.02_30)] rounded-2xl p-6 border-2 border-[oklch(0.25_0.02_30)]">
+                    <div className="text-3xl font-black text-blue-400">
+                      {loading ? '...' : stats.userCount}
+                    </div>
+                    <div className="text-[oklch(0.5_0.02_30)]">Total Users</div>
+                  </div>
+                  <div className="bg-[oklch(0.18_0.02_30)] rounded-2xl p-6 border-2 border-[oklch(0.25_0.02_30)]">
+                    <div className="text-3xl font-black text-green-400">
+                      {loading ? '...' : stats.subscriberCount || subscribedTenants.length}
+                    </div>
+                    <div className="text-[oklch(0.5_0.02_30)]">Subscribers</div>
+                  </div>
+                  <div className="bg-[oklch(0.18_0.02_30)] rounded-2xl p-6 border-2 border-[oklch(0.25_0.02_30)]">
+                    <div className="text-3xl font-black text-[oklch(0.65_0.2_25)]">
+                      ${loading ? '...' : stats.mrr || (subscribedTenants.length * CONFIG.pricing.monthly)}
+                    </div>
+                    <div className="text-[oklch(0.5_0.02_30)]">Monthly Revenue</div>
+                  </div>
+                </div>
+
+                {/* Quick Stats */}
+                <div className="grid md:grid-cols-2 gap-6">
+                  <div className="bg-[oklch(0.18_0.02_30)] rounded-2xl p-6 border-2 border-[oklch(0.25_0.02_30)]">
+                    <h2 className="text-xl font-bold mb-4">Recent Activity</h2>
+                    {loading ? (
+                      <p className="text-[oklch(0.5_0.02_30)]">Loading...</p>
+                    ) : tenants.length === 0 ? (
+                      <p className="text-[oklch(0.5_0.02_30)]">No activity yet.</p>
+                    ) : (
+                      <div className="space-y-3">
+                        {tenants.slice(0, 5).map((tenant) => (
+                          <div key={tenant.subdomain} className="flex items-center justify-between p-3 bg-[oklch(0.22_0.02_30)] rounded-lg">
+                            <div className="flex items-center gap-3">
+                              <div className="w-8 h-8 rounded-full bg-[oklch(0.3_0.02_30)] flex items-center justify-center text-sm">
+                                📼
+                              </div>
+                              <div>
+                                <div className="font-medium text-sm">{tenant.subdomain}</div>
+                                <div className="text-xs text-[oklch(0.5_0.02_30)]">
+                                  {new Date(tenant.createdAt).toLocaleDateString()}
+                                </div>
+                              </div>
+                            </div>
+                            <SubscriptionBadge status={tenant.subscriptionStatus} />
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="bg-[oklch(0.18_0.02_30)] rounded-2xl p-6 border-2 border-[oklch(0.25_0.02_30)]">
+                    <h2 className="text-xl font-bold mb-4">Revenue Breakdown</h2>
+                    <div className="space-y-4">
+                      <div className="flex justify-between items-center">
+                        <span className="text-[oklch(0.6_0.02_30)]">Monthly Subscribers</span>
+                        <span className="font-bold">{subscribedTenants.filter(t => t.billingPeriod !== 'yearly').length}</span>
+                      </div>
+                      <div className="flex justify-between items-center">
+                        <span className="text-[oklch(0.6_0.02_30)]">Yearly Subscribers</span>
+                        <span className="font-bold">{subscribedTenants.filter(t => t.billingPeriod === 'yearly').length}</span>
+                      </div>
+                      <div className="flex justify-between items-center">
+                        <span className="text-[oklch(0.6_0.02_30)]">Free / Trial</span>
+                        <span className="font-bold">{trialTenants.length}</span>
+                      </div>
+                      <div className="border-t border-[oklch(0.25_0.02_30)] pt-4 flex justify-between items-center">
+                        <span className="text-[oklch(0.6_0.02_30)]">ARR (Estimated)</span>
+                        <span className="font-bold text-green-400">
+                          ${(subscribedTenants.length * CONFIG.pricing.monthly * 12).toLocaleString()}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </>
+            )}
+
+            {/* Tenants Tab */}
+            {activeTab === 'tenants' && (
+              <div className="bg-[oklch(0.18_0.02_30)] rounded-2xl p-6 border-2 border-[oklch(0.25_0.02_30)]">
+                <div className="flex items-center justify-between mb-4">
+                  <h2 className="text-xl font-bold">All Mixtapes</h2>
+                  <span className="text-sm text-[oklch(0.5_0.02_30)]">{tenants.length} total</span>
+                </div>
+                {loading ? (
+                  <p className="text-[oklch(0.5_0.02_30)]">Loading...</p>
+                ) : tenants.length === 0 ? (
+                  <p className="text-[oklch(0.5_0.02_30)]">No mixtapes created yet.</p>
+                ) : (
+                  <div className="space-y-3">
+                    {tenants.map((tenant) => (
+                      <div key={tenant.subdomain} className="flex items-center justify-between p-4 bg-[oklch(0.22_0.02_30)] rounded-xl">
+                        <div className="flex items-center gap-4">
+                          <div className="w-10 h-10 rounded-lg bg-[oklch(0.3_0.02_30)] flex items-center justify-center">
+                            📼
+                          </div>
+                          <div>
+                            <a
+                              href={`https://${tenant.subdomain}.${CONFIG.domain}`}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="font-semibold hover:text-[oklch(0.65_0.2_25)] transition-colors"
+                            >
+                              {tenant.subdomain}.{CONFIG.domain}
+                            </a>
+                            <div className="text-sm text-[oklch(0.5_0.02_30)]">{tenant.email || 'No email'}</div>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-4">
+                          <SubscriptionBadge status={tenant.subscriptionStatus} />
+                          <span className="text-sm text-[oklch(0.5_0.02_30)]">
+                            {new Date(tenant.createdAt).toLocaleDateString()}
+                          </span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Billing Tab */}
+            {activeTab === 'billing' && (
+              <div className="space-y-6">
+                {/* Subscription Stats */}
+                <div className="grid md:grid-cols-3 gap-6">
+                  <div className="bg-gradient-to-br from-green-500/20 to-green-600/10 rounded-2xl p-6 border-2 border-green-500/30">
+                    <div className="flex items-center gap-3 mb-2">
+                      <div className="w-10 h-10 rounded-full bg-green-500/20 flex items-center justify-center">
+                        <span className="text-green-400">✓</span>
+                      </div>
+                      <div>
+                        <div className="text-2xl font-black text-green-400">{subscribedTenants.length}</div>
+                        <div className="text-sm text-green-400/70">Active Subscribers</div>
+                      </div>
+                    </div>
+                  </div>
+                  <div className="bg-gradient-to-br from-yellow-500/20 to-yellow-600/10 rounded-2xl p-6 border-2 border-yellow-500/30">
+                    <div className="flex items-center gap-3 mb-2">
+                      <div className="w-10 h-10 rounded-full bg-yellow-500/20 flex items-center justify-center">
+                        <span className="text-yellow-400">⏳</span>
+                      </div>
+                      <div>
+                        <div className="text-2xl font-black text-yellow-400">{trialTenants.length}</div>
+                        <div className="text-sm text-yellow-400/70">Free / Trial</div>
+                      </div>
+                    </div>
+                  </div>
+                  <div className="bg-gradient-to-br from-[oklch(0.65_0.2_25)]/20 to-[oklch(0.65_0.2_25)]/10 rounded-2xl p-6 border-2 border-[oklch(0.65_0.2_25)]/30">
+                    <div className="flex items-center gap-3 mb-2">
+                      <div className="w-10 h-10 rounded-full bg-[oklch(0.65_0.2_25)]/20 flex items-center justify-center">
+                        <span className="text-[oklch(0.65_0.2_25)]">$</span>
+                      </div>
+                      <div>
+                        <div className="text-2xl font-black text-[oklch(0.65_0.2_25)]">
+                          ${stats.mrr || (subscribedTenants.length * CONFIG.pricing.monthly)}
+                        </div>
+                        <div className="text-sm text-[oklch(0.65_0.2_25)]/70">MRR</div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Plans Config */}
+                <div className="bg-[oklch(0.18_0.02_30)] rounded-2xl p-6 border-2 border-[oklch(0.25_0.02_30)]">
+                  <h2 className="text-xl font-bold mb-4">Your Plans</h2>
+                  <div className="grid md:grid-cols-2 gap-4">
+                    <div className="p-4 bg-[oklch(0.22_0.02_30)] rounded-xl">
+                      <div className="flex items-center justify-between mb-2">
+                        <span className="font-semibold">Monthly Plan</span>
+                        <span className="text-2xl font-black">${CONFIG.pricing.monthly}</span>
+                      </div>
+                      <p className="text-sm text-[oklch(0.5_0.02_30)]">Per month, billed monthly</p>
+                    </div>
+                    <div className="p-4 bg-[oklch(0.22_0.02_30)] rounded-xl border-2 border-[oklch(0.65_0.2_25)]/50">
+                      <div className="flex items-center justify-between mb-2">
+                        <div className="flex items-center gap-2">
+                          <span className="font-semibold">Yearly Plan</span>
+                          <span className="text-xs bg-[oklch(0.65_0.2_25)] px-2 py-0.5 rounded">SAVE 17%</span>
+                        </div>
+                        <span className="text-2xl font-black">${CONFIG.pricing.yearly}</span>
+                      </div>
+                      <p className="text-sm text-[oklch(0.5_0.02_30)]">Per year, billed annually</p>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Subscribers List */}
+                <div className="bg-[oklch(0.18_0.02_30)] rounded-2xl p-6 border-2 border-[oklch(0.25_0.02_30)]">
+                  <h2 className="text-xl font-bold mb-4">Subscribers</h2>
+                  {subscribedTenants.length === 0 ? (
+                    <div className="text-center py-8">
+                      <div className="text-4xl mb-2">💳</div>
+                      <p className="text-[oklch(0.5_0.02_30)]">No subscribers yet</p>
+                      <p className="text-sm text-[oklch(0.4_0.02_30)] mt-1">
+                        Subscription data is populated via Clerk Billing webhooks
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="space-y-3">
+                      {subscribedTenants.map((tenant) => (
+                        <div key={tenant.subdomain} className="flex items-center justify-between p-4 bg-[oklch(0.22_0.02_30)] rounded-xl">
+                          <div>
+                            <div className="font-semibold">{tenant.subdomain}.{CONFIG.domain}</div>
+                            <div className="text-sm text-[oklch(0.5_0.02_30)]">{tenant.email}</div>
+                          </div>
+                          <div className="flex items-center gap-3">
+                            <span className="text-sm font-medium">
+                              ${tenant.billingPeriod === 'yearly' ? CONFIG.pricing.yearly + '/yr' : CONFIG.pricing.monthly + '/mo'}
+                            </span>
+                            <span className="px-2 py-1 rounded text-xs bg-green-500/20 text-green-400">
+                              active
+                            </span>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Clerk Billing Setup */}
+                <div className="bg-gradient-to-r from-[oklch(0.18_0.02_30)] to-[oklch(0.2_0.03_25)] rounded-2xl p-6 border-2 border-[oklch(0.25_0.02_30)]">
+                  <div className="flex items-start gap-4">
+                    <div className="w-12 h-12 rounded-xl bg-[oklch(0.65_0.2_25)]/20 flex items-center justify-center flex-shrink-0">
+                      <span className="text-2xl">⚡</span>
+                    </div>
+                    <div>
+                      <h3 className="font-bold text-lg mb-1">Clerk Billing Integration</h3>
+                      <p className="text-[oklch(0.6_0.02_30)] text-sm mb-4">
+                        To enable real-time subscription tracking, configure Clerk Billing webhooks to send events to your Worker API.
+                      </p>
+                      <div className="flex flex-wrap gap-3">
+                        <a
+                          href="https://dashboard.clerk.com"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-2 px-4 py-2 bg-[oklch(0.65_0.2_25)] hover:bg-[oklch(0.55_0.2_25)] rounded-lg font-medium text-sm transition-colors"
+                        >
+                          Open Clerk Dashboard →
+                        </a>
+                        <a
+                          href="https://clerk.com/docs/guides/billing/overview"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-2 px-4 py-2 bg-[oklch(0.25_0.02_30)] hover:bg-[oklch(0.3_0.02_30)] rounded-lg font-medium text-sm transition-colors"
+                        >
+                          View Docs
+                        </a>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      );
+    }
+
+    // Subscription Badge Component
+    function SubscriptionBadge({ status }) {
+      const badges = {
+        active: { bg: 'bg-green-500/20', text: 'text-green-400', label: 'Subscribed' },
+        trial: { bg: 'bg-yellow-500/20', text: 'text-yellow-400', label: 'Trial' },
+        past_due: { bg: 'bg-red-500/20', text: 'text-red-400', label: 'Past Due' },
+        canceled: { bg: 'bg-gray-500/20', text: 'text-gray-400', label: 'Canceled' },
+      };
+      const badge = badges[status] || { bg: 'bg-blue-500/20', text: 'text-blue-400', label: 'Free' };
+
+      return (
+        <span className={`px-2 py-1 rounded text-xs ${badge.bg} ${badge.text}`}>
+          {badge.label}
+        </span>
+      );
+    }
+
+    function AdminApp() {
+      return (
+        <div className="min-h-screen bg-[oklch(0.12_0.03_30)] text-[oklch(0.95_0.01_90)]">
+          <SignedOut>
+            <div className="min-h-screen flex items-center justify-center p-4">
+              <div className="w-full max-w-md">
+                <div className="text-center mb-8">
+                  <div className="text-6xl mb-4">🔐</div>
+                  <h1 className="text-2xl font-bold mb-2">Admin Access</h1>
+                  <p className="text-[oklch(0.6_0.02_30)]">Sign in with an admin account</p>
+                </div>
+                <div className="bg-[oklch(0.18_0.02_30)] rounded-2xl p-6 border-2 border-[oklch(0.25_0.02_30)]">
+                  <SignIn routing="hash" />
+                </div>
+              </div>
+            </div>
+          </SignedOut>
+          <SignedIn>
+            <AdminDashboard />
+          </SignedIn>
+        </div>
+      );
+    }
+
+    // ============================================
+    // ROUTER
+    // ============================================
+    function App() {
+      if (isLanding) {
+        return <LandingPage />;
+      }
+
+      if (isAdmin) {
+        return (
+          <ClerkProvider publishableKey={CONFIG.clerkPublishableKey}>
+            <AdminApp />
+          </ClerkProvider>
+        );
+      }
+
+      if (isTenant) {
+        return (
+          <ClerkProvider publishableKey={CONFIG.clerkPublishableKey}>
+            <TenantApp />
+          </ClerkProvider>
+        );
+      }
+
+      return <LandingPage />;
+    }
+
+    // ============================================
+    // RENDER
+    // ============================================
+    createRoot(document.getElementById("root")).render(<App />);
+  </script>
+</body>
+</html>
